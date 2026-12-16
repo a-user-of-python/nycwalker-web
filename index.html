@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>NYCWalker Web v2.0 — Endless New York</title>
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="loading">
+  <h1>NYCWalker <span>Web v2.0</span></h1>
+  <p class="sub">An endless New York. The streets never end — keep walking.</p>
+  <div id="barWrap"><div id="bar"></div></div>
+  <p id="loadText">Loading…</p>
+  <p class="fine">Needs internet once for the Three.js library (CDN), and this folder served over http — see README.</p>
+</div>
+
+<div id="overlay" style="display:none">
+  <div class="card">
+    <h1>NYCWalker <span>Web v2.0</span></h1>
+    <p>You start at <b>W 34th St &amp; 5th Ave</b>. Every direction goes forever:
+       avenues and cross streets keep generating, numbered as far as you walk.</p>
+    <p class="keys">
+      <b>W A S D</b> walk &nbsp;·&nbsp; <b>Mouse</b> look &nbsp;·&nbsp; <b>Shift</b> run<br>
+      <b>Space</b> jump &nbsp;·&nbsp; <b>F</b> fly on/off &nbsp;·&nbsp; <b>Q / E</b> down / up (flying) &nbsp;·&nbsp; <b>Esc</b> pause
+    </p>
+    <button id="startBtn">Click to walk</button>
+    <p class="keys"><label>Quality
+      <select id="quality2">
+        <option value="low">Low</option>
+        <option value="medium" selected>Medium</option>
+        <option value="high">High</option>
+      </select></label></p>
+    <p class="fine">Assets: New York City Builder Kit by atimearound (see LICENSE.txt)</p>
+  </div>
+</div>
+
+<div id="hud" style="display:none">
+  <div id="street">W 34th St &amp; 5th Ave</div>
+  <div id="stats">— FPS</div>
+  <div id="mode"><span id="flyState">WALK</span>
+    <label>Quality
+      <select id="quality">
+        <option value="low">Low</option>
+        <option value="medium" selected>Medium</option>
+        <option value="high">High</option>
+      </select>
+    </label>
+  </div>
+  <div id="hint">WASD walk · Shift run · Space jump · F fly · Q/E down/up</div>
+  <div id="cross">+</div>
+</div>
+
+<div id="touchBtns" style="display:none">
+  <button id="jumpBtn">JUMP</button>
+  <button id="flyBtn">FLY</button>
+</div>
+
+<script>
+  // If the module (or the CDN) never starts, say so instead of hanging.
+  setTimeout(function () {
+    if (!window.__nycStarted) {
+      var el = document.getElementById('loadText');
+      if (el) el.textContent = 'Could not load the Three.js library from the CDN. ' +
+        'Check your internet connection, and serve this folder over http ' +
+        '(python3 -m http.server) instead of double-clicking index.html.';
+    }
+  }, 12000);
+</script>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
