@@ -40,3 +40,15 @@ h1 span { font-size: 20px; opacity: .75; font-weight: 600; }
 @media (max-width: 700px) {
   #street { font-size: 19px; } #hint { display: none; } h1 { font-size: 30px; }
 }
+
+#clock { position: absolute; top: 104px; left: 18px; font-size: 20px; font-weight: 800;
+  background: rgba(0,0,0,.5); padding: 4px 12px; border-radius: 8px; }
+#prompt { position: absolute; bottom: 64px; left: 50%; transform: translateX(-50%);
+  font-size: 19px; font-weight: 800; background: rgba(0,0,0,.65); color: #ffd75e;
+  padding: 10px 20px; border-radius: 10px; border: 2px solid #ffd75e; white-space: nowrap; }
+#place { position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+  font-size: 22px; font-weight: 800; background: rgba(0,0,0,.55);
+  padding: 8px 18px; border-radius: 10px; }
+.tbtn { font-size: 15px; font-weight: 700; padding: 6px 12px; border: 0; border-radius: 8px;
+  background: #f2b705; color: #201600; cursor: pointer; margin: 2px; }
+#daySpeed { font-size: 15px; padding: 4px 6px; border-radius: 6px; }

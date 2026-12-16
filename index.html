@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<title>NYCWalker Web v2.0 — Endless New York</title>
+<title>NYCWalker Web v2.1 — Endless New York</title>
 <link rel="stylesheet" href="style.css">
 <script type="importmap">
 { "imports": {
@@ -14,7 +14,7 @@
 </head>
 <body>
 <div id="loading">
-  <h1>NYCWalker <span>Web v2.0</span></h1>
+  <h1>NYCWalker <span>Web v2.1</span></h1>
   <p class="sub">An endless New York. The streets never end — keep walking.</p>
   <div id="barWrap"><div id="bar"></div></div>
   <p id="loadText">Loading…</p>
@@ -23,14 +23,29 @@
 
 <div id="overlay" style="display:none">
   <div class="card">
-    <h1>NYCWalker <span>Web v2.0</span></h1>
+    <h1>NYCWalker <span>Web v2.1</span></h1>
     <p>You start at <b>W 34th St &amp; 5th Ave</b>. Every direction goes forever:
        avenues and cross streets keep generating, numbered as far as you walk.</p>
     <p class="keys">
       <b>W A S D</b> walk &nbsp;·&nbsp; <b>Mouse</b> look &nbsp;·&nbsp; <b>Shift</b> run<br>
-      <b>Space</b> jump &nbsp;·&nbsp; <b>F</b> fly on/off &nbsp;·&nbsp; <b>Q / E</b> down / up (flying) &nbsp;·&nbsp; <b>Esc</b> pause
+      <b>Space</b> jump / fly up &nbsp;·&nbsp; <b>F</b> fly on/off &nbsp;·&nbsp; <b>Q</b> fly down<br>
+      <b>E</b> enter / exit buildings (25 interiors!) &nbsp;·&nbsp; <b>Esc</b> pause<br>
+      Full day/night cycle — 1 day = 10 minutes. Streetlights and windows light up at night.
     </p>
     <button id="startBtn">Click to walk</button>
+    <p class="keys">Time:
+      <button class="tbtn" id="tDawn">Dawn</button>
+      <button class="tbtn" id="tNoon">Noon</button>
+      <button class="tbtn" id="tDusk">Dusk</button>
+      <button class="tbtn" id="tNight">Midnight</button>
+      <label>Day length
+      <select id="daySpeed">
+        <option value="2">2 min</option>
+        <option value="5">5 min</option>
+        <option value="10" selected>10 min</option>
+        <option value="20">20 min</option>
+        <option value="60">1 hour</option>
+      </select></label></p>
     <p class="keys"><label>Quality
       <select id="quality2">
         <option value="low">Low</option>
@@ -44,6 +59,9 @@
 <div id="hud" style="display:none">
   <div id="street">W 34th St &amp; 5th Ave</div>
   <div id="stats">— FPS</div>
+  <div id="clock">09:00</div>
+  <div id="place" style="display:none"></div>
+  <div id="prompt" style="display:none"></div>
   <div id="mode"><span id="flyState">WALK</span>
     <label>Quality
       <select id="quality">
@@ -53,13 +71,14 @@
       </select>
     </label>
   </div>
-  <div id="hint">WASD walk · Shift run · Space jump · F fly · Q/E down/up</div>
+  <div id="hint">WASD walk · Shift run · Space jump · E enter building · F fly · Q down</div>
   <div id="cross">+</div>
 </div>
 
 <div id="touchBtns" style="display:none">
   <button id="jumpBtn">JUMP</button>
   <button id="flyBtn">FLY</button>
+  <button id="enterBtn">ENTER</button>
 </div>
 
 <script>

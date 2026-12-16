@@ -139,3 +139,93 @@ export function onSidewalk(x, z) {
   const lx = x - bx * PITCH_X, lz = z - bz * PITCH_Z;
   return Math.abs(lx) <= BLOCK_W / 2 && Math.abs(lz) <= BLOCK_D / 2;
 }
+
+// Crosswalks for the SE intersection of a chunk (avenue centre x=56, street
+// centre z=36 in block-local metres). Each crosswalk sits OUTSIDE the
+// intersection box, in the road segment it crosses, so the four can never
+// overlap each other at the corners (v2.0 painted all four inside the
+// intersection texture and the corner stripes merged). w/d are the final
+// x/z extents; 'ns' crosses the avenue (walk along z), 'ew' crosses the
+// cross street (walk along x).
+export function crosswalkRects() {
+  const cx = BLOCK_W / 2 + 11, cz = BLOCK_D / 2 + 8; // intersection centre
+  const aveW = PITCH_X - BLOCK_W, stW = PITCH_Z - BLOCK_D; // 22, 16
+  const band = 3, gap = 0.4, margin = 1;
+  const dz = stW / 2 + gap + band / 2, dx = aveW / 2 + gap + band / 2;
+  return [
+    { x: cx, z: cz - dz, w: aveW - 2 * margin, d: band, dir: 'ns' },
+    { x: cx, z: cz + dz, w: aveW - 2 * margin, d: band, dir: 'ns' },
+    { x: cx - dx, z: cz, w: band, d: stW - 2 * margin, dir: 'ew' },
+    { x: cx + dx, z: cz, w: band, d: stW - 2 * margin, dir: 'ew' },
+  ];
+}
+
+// ---------- v2.1 pure logic ----------
+export function rectsOverlap(a, b) {
+  return Math.abs(a.x - b.x) * 2 < a.w + b.w && Math.abs(a.z - b.z) * 2 < a.d + b.d;
+}
+
+// Transform model-local footprint rects into world rects for a placement.
+// Rotations are cardinal, so rects stay axis-aligned.
+export function worldFootprint(rects, cx, cz, rotY, scaleW, scaleD, inset = 0.22) {
+  const out = [];
+  for (const [x1, z1, x2, z2] of rects) {
+    let pts = [[x1, z1], [x2, z1], [x1, z2], [x2, z2]].map(([x, z]) => {
+      x *= scaleW; z *= scaleD;
+      const c = Math.cos(rotY), s = Math.sin(rotY);
+      return [cx + x * c + z * s, cz - x * s + z * c];
+    });
+    const xs = pts.map(p => p[0]), zs = pts.map(p => p[1]);
+    const r = { minX: Math.min(...xs) + inset, maxX: Math.max(...xs) - inset,
+                minZ: Math.min(...zs) + inset, maxZ: Math.max(...zs) - inset };
+    if (r.maxX > r.minX && r.maxZ > r.minZ) out.push(r);
+  }
+  return out;
+}
+// Circle (player) vs footprint rects: returns pushout vector or null.
+// Push along the smallest penetration axis so movement slides along walls.
+export function circlePushout(x, z, radius, rects) {
+  let best = null;
+  for (const r of rects) {
+    const nx = Math.max(r.minX, Math.min(x, r.maxX));
+    const nz = Math.max(r.minZ, Math.min(z, r.maxZ));
+    const dx = x - nx, dz = z - nz, d2 = dx * dx + dz * dz;
+    if (d2 >= radius * radius) continue;
+    if (d2 > 1e-9) {
+      const d = Math.sqrt(d2), push = radius - d;
+      const cand = { x: dx / d * push, z: dz / d * push, mag: push };
+      if (!best || cand.mag > best.mag) best = cand;
+    } else { // centre inside rect: exit via nearest edge
+      const opts = [
+        { x: r.minX - radius - x, z: 0 }, { x: r.maxX + radius - x, z: 0 },
+        { x: 0, z: r.minZ - radius - z }, { x: 0, z: r.maxZ + radius - z }];
+      opts.sort((a, b) => Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z));
+      const cand = { ...opts[0], mag: Math.hypot(opts[0].x, opts[0].z) };
+      if (!best || cand.mag > best.mag) best = cand;
+    }
+  }
+  return best;
+}
+
+// Traffic lights: 24 s cycle. Avenue green 0-10, yellow 10-12, all-red 12-13,
+// street green 13-21, yellow 21-23, all-red 23-24. Offset per intersection.
+export function lightState(t, ix, iz) {
+  const ph = ((t + ((ix * 7 + iz * 13) % 5)) % 24 + 24) % 24;
+  if (ph < 10) return { avenue: 'green', street: 'red' };
+  if (ph < 12) return { avenue: 'yellow', street: 'red' };
+  if (ph < 13) return { avenue: 'red', street: 'red' };
+  if (ph < 21) return { avenue: 'red', street: 'green' };
+  if (ph < 23) return { avenue: 'red', street: 'yellow' };
+  return { avenue: 'red', street: 'red' };
+}
+// Car desired speed given gap to obstacle ahead (m, Infinity if clear).
+export function carTargetSpeed(cruise, gap, lightStop) {
+  let v = cruise;
+  if (gap < 14) v = Math.min(v, Math.max(0, (gap - 5.2) * 0.9));
+  if (lightStop !== null && lightStop < 26) v = Math.min(v, Math.max(0, (lightStop - 1.5) * 0.55));
+  return v;
+}
+// Deterministic interior choice for a building at world (x,z).
+export function interiorIndex(x, z, count) {
+  return hash2(Math.round(x * 2), Math.round(z * 2), 4242) % count;
+}

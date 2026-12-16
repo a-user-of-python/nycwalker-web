@@ -1,4 +1,4 @@
-# NYCWalker Web v2.0 — Endless New York
+# NYCWalker Web v2.1 — Endless New York
 
 A web-based first-person walker through an **endless** procedural New York:
 avenues and cross streets generate forever in every direction, numbered as
@@ -20,7 +20,7 @@ from `file://`, so double-clicking `index.html` will not work) plus internet
 once for the Three.js library from its CDN.
 
 ```bash
-cd NYCWalker-Web-v2.0
+cd NYCWalker-Web-v2.1
 python3 -m http.server 8000
 ```
 
@@ -73,3 +73,20 @@ Assets: New York City Builder Kit by atimearound, royalty-free for use in
 games/apps (see `LICENSE.txt`). The assets themselves may not be
 redistributed as an asset pack. Third-party CC0 material is listed in
 `THIRD_PARTY_NOTICES.md`.
+
+## v2.1 changes
+- Crosswalks fixed: zebra bands sit outside the intersection box (merged
+  geometry at y=0.02), corners can never overlap or z-fight.
+- 1024px street/sidewalk textures: aggregate, cracks, patches, manholes,
+  worn paint, concrete slabs; max anisotropy.
+- Building hitboxes from each model's actual footprint geometry
+  (bay windows, turrets, corner chamfers), slide collision.
+- Heavy optimisation: LOD swaps hidden in fog, only near buildings cast
+  shadows, pixel-ratio caps, time-sliced chunk builds, instanced props/cars.
+- 25 enterable interiors (E at a building front): diner, bodega, subway
+  station, museum, penthouse and 20 more; same building = same interior.
+- Car AI: lanes both ways, turns, traffic lights, yielding, car-following.
+  Detailed procedural cars (taxi/van/truck/SUV), bishop's-crook lampposts.
+- Day/night cycle (1 day = 10 min default, adjustable): sun/moon, dawn/dusk
+  sky, stars, glowing streetlights + light pools, lit windows, headlights.
+  HUD clock; Dawn/Noon/Dusk/Midnight buttons in the pause card.
