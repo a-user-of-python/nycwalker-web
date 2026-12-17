@@ -6,11 +6,14 @@ import { FOOTPRINTS } from './footprints.js';
 import {
   PITCH_X, PITCH_Z, BLOCK_W, BLOCK_D, planBlock, rngFor, hash2,
   streetNames, blockOf, onSidewalk, crosswalkRects, worldFootprint,
-  circlePushout, lightState, carTargetSpeed, interiorIndex,
+  circlePushout, lightState, carTargetSpeed, interiorIndex, intersectionAt,
 } from './citygen.js';
 import { INTERIORS, buildInterior, interiorName } from './interiors.js';
 import { lamppostGeometry, lampLensGeometry, trafficLightGeometry,
-         TRAFFIC_LAMP_OFFSETS, makeCarFleet, CAR_VARIANTS } from './props.js';
+         TRAFFIC_LAMP_OFFSETS, makeCarFleet, CAR_VARIANTS, LAMP_HEAD,
+         treeTrunkGeometry, treeCanopyGeometry, hydrantGeometry,
+         benchGeometry, trashCanGeometry, planterGeometry, shrubGeometry,
+         subwayEntranceGeometry } from './props.js';
 
 window.__nycStarted = true;
 const $ = id => document.getElementById(id);
@@ -20,31 +23,45 @@ const ST_Z0 = BLOCK_D / 2 + 8;     // 36: street centre lines at 36 + k*72
 
 // ---------- renderer / scene ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.shadowMap.enabled = true; // was never set: no shadows at all in v2.1
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
+renderer.toneMappingExposure = 1.12; // day; lerps up at night (updateDayNight)
 document.body.appendChild(renderer.domElement);
 const MAX_ANISO = Math.min(16, renderer.capabilities.getMaxAnisotropy());
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x9fc7e8);
-scene.fog = new THREE.Fog(0x9fc7e8, 70, 340); // LOD swaps happen inside the fog
+scene.fog = new THREE.Fog(0x9fc7e8, 55, 340); // medium defaults; applyQuality retunes
 const camera = new THREE.PerspectiveCamera(72, 1, 0.1, 700);
 
-const hemi = new THREE.HemisphereLight(0xcfe6ff, 0x8a7f70, 0.95);
+const hemi = new THREE.HemisphereLight(0xcfe6ff, 0x9a7f63, 1.0); // warmer ground bounce
 scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xfff2dd, 2.4);
 sun.castShadow = true;
 sun.shadow.mapSize.set(1024, 1024);
 Object.assign(sun.shadow.camera, { left: -75, right: 75, top: 75, bottom: -75, near: 10, far: 500 });
+sun.shadow.camera.updateProjectionMatrix(); // ortho bounds are inert without this
 sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.05;
+sun.shadow.radius = 2; // softens PCF edges where supported
 scene.add(sun, sun.target);
-// Pooled point lights that follow the nearest lampposts at night (perf).
-const poolLights = [];
-for (let i = 0; i < 3; i++) {
-  const p = new THREE.PointLight(0xffc37a, 0, 26, 1.8);
-  scene.add(p); poolLights.push(p);
+// Dynamic lighting pools (v2.2): real lights are pooled and reassigned to
+// the nearest emitters ~7x/s (assignDynamicLights); every other emitter in
+// view gets an instanced additive pool decal / cone, so the whole view
+// glows without paying for hundreds of real lights. Pool sizes are created
+// ONCE at the max (6+6) and quality only changes how many are driven:
+// changing the light count would recompile every shader.
+let poolSpotN = 4, poolPointN = 4; // medium; applyQuality scales 2/2, 4/4, 6/6
+const spotPool = [], pointPool = [];
+for (let i = 0; i < 6; i++) {
+  const sp = new THREE.SpotLight(0xffe6b8, 0, 40, 0.44, 0.55, 1.6);
+  sp.userData = { car: null, target: 0 };
+  scene.add(sp, sp.target); spotPool.push(sp);
+  const pt = new THREE.PointLight(0xffc37a, 0, 27, 1.8);
+  pt.userData = { lamp: null, target: 0 };
+  scene.add(pt); pointPool.push(pt);
 }
 // Stars (cheap points dome following the player, opacity by night).
 const starGeo = new THREE.BufferGeometry();
@@ -221,6 +238,17 @@ const CATEGORY_INTERIOR = { diner:'Diner', commercial:'Bank', civic:'Library',
   brownstone:'Brownstone Living Room', artdeco:'Apartment Lobby', loft:'Record Shop',
   glass:'Office', warehouse:'Warehouse', suburban:'Brownstone Living Room',
   brickapt:'Apartment Lobby', corner:'Bodega', corner12:'Bakery', venue:'Subway Station' };
+// Storefront dressing: awnings on low street-wall buildings, sign bands on
+// the commercial ones. Corner/kiosk/suburban/glass/civic skip both (corner
+// fronts are L-shaped, an awning band would float across the chamfer).
+const AWNING_CATS = new Set(['commercial', 'diner', 'bank', 'loft', 'brickapt', 'brownstone']);
+const SIGN_CATS = new Set(['commercial', 'diner', 'bank', 'loft']);
+const AWNING_COLORS = [0x7a2e2e, 0x274e3d, 0x27355e, 0x6e5636, 0x4a2e4e, 0x8c5a2b, 0x33555e, 0x5e2733];
+const SIGN_COLORS = [0xd8b93a, 0xc94f38, 0x3a7ca5, 0xe8e0cc, 0x4f9e6b, 0xd97b2f, 0x7a5ea8, 0xe8e8e8];
+const CANOPY_GREENS = [0x3f7031, 0x4a7c3a, 0x568a3e, 0x38652e, 0x63914a, 0x47753d];
+// Near-white tints if the canopy geometry bakes its own vertex colours
+// (instance colour multiplies, so full greens would double-darken).
+const CANOPY_TINTS = [0xd8e8c8, 0xffffff, 0xc8e0b0, 0xe8f0d0, 0xb8d8a8, 0xf0f4e0];
 
 function groundPlane(geo, mat, x, z, y = 0) {
   const mesh = new THREE.Mesh(geo, mat);
@@ -243,9 +271,14 @@ function buildChunk(bx, bz) {
   group.add(cw);
 
   const colliders = [], buildings = [], lamps = [], trees = [], doors = [];
-  for (const p of planBlock(bx, bz, MODELS)) {
+  const awnings = [], signs = [], glows = [], planters = [];
+  const placements = planBlock(bx, bz, MODELS);
+  const kiosks = placements.filter(p => p.model.role === 'kiosk')
+    .map(p => ({ x: cx + p.x, z: cz + p.z }));
+  const nearKiosk = (x, z, r) => kiosks.some(k => Math.hypot(k.x - x, k.z - z) < r);
+  for (const p of placements) {
     const holder = new THREE.Group();
-    holder.position.set(p.x, 0.15, p.z);
+    holder.position.set(p.x, 0.15, p.z); // sidewalk top
     holder.rotation.y = p.rotY;
     holder.scale.set(p.scaleW, p.scaleH, p.scaleD);
     const lods = templates.get(p.model.id).map(t => t ? t.clone(true) : null);
@@ -261,32 +294,141 @@ function buildChunk(bx, bz) {
     // Entrance on the street-facing side.
     const fx = Math.sin(p.rotY), fz = Math.cos(p.rotY);
     const front = (p.model.d * p.scaleD) / 2;
+    const seed = hash2(bx * 31 + Math.round(p.x), bz * 17 + Math.round(p.z), 66);
     doors.push({ x: wx + fx * (front + 0.4), z: wz + fz * (front + 0.4),
-                 bx: wx, bz: wz, category: p.model.category, seed: hash2(bx * 31 + Math.round(p.x), bz * 17 + Math.round(p.z), 66) });
+                 bx: wx, bz: wz, category: p.model.category, seed });
+    // Storefront dressing + night glow spill, from the same front face.
+    const frontX = wx + fx * front, frontZ = wz + fz * front;
+    const width = Math.min(p.model.w * p.scaleW * 0.8, 14);
+    const height = p.model.h * p.scaleH;
+    if (p.model.role === 'wall' && height < 45 && AWNING_CATS.has(p.model.category)) {
+      if (seed % 100 < 74) {
+        awnings.push({ x: frontX + fx * 0.62, z: frontZ + fz * 0.62, rot: p.rotY, w: width,
+                       c: AWNING_COLORS[seed % AWNING_COLORS.length] });
+        glows.push({ x: frontX + fx * 1.05, z: frontZ + fz * 1.05, rot: p.rotY,
+                     w: width, d: 1.35, c: 0xffd9a0, k: 1 });
+      }
+      if (SIGN_CATS.has(p.model.category) && (seed >> 4) % 100 < 82)
+        signs.push({ x: frontX + fx * 0.14, z: frontZ + fz * 0.14, rot: p.rotY, w: width,
+                     c: SIGN_COLORS[(seed >> 3) % SIGN_COLORS.length] });
+    } else if (height >= 45) {
+      // Lit-window spill on the sidewalk in front of tall buildings.
+      glows.push({ x: frontX + fx * 1.1, z: frontZ + fz * 1.1, rot: p.rotY,
+                   w: Math.min(width, 12), d: 1.2, c: 0xcfd8ff, k: 0.4 });
+    }
+    // Planter + shrub against the front, offset along it so the door
+    // (front centre) stays clear.
+    if (p.model.role === 'wall' && width > 5 && (seed >> 8) % 100 < 36) {
+      const off = Math.min(Math.max(2.1, width * 0.3), width / 2 - 0.7) *
+                  ((seed >> 12) % 2 ? 1 : -1);
+      const tx = Math.cos(p.rotY), tz = -Math.sin(p.rotY); // local +X in world
+      const px2 = frontX + fx * 0.85 + tx * off, pz2 = frontZ + fz * 0.85 + tz * off;
+      if (!nearKiosk(px2, pz2, 3))
+        planters.push({ x: px2, z: pz2, rot: p.rotY, s: 0.9 + ((seed >> 16) % 30) / 100 });
+    }
   }
-  const rng = rngFor(bx, bz, 77);
-  for (const sx of [-1, 1]) for (const fz of [-18, 0, 18])
-    lamps.push({ x: cx + sx * (BLOCK_W / 2 - 0.7), z: cz + fz + (rng() - 0.5) * 4,
-                 rot: sx > 0 ? Math.PI / 2 : -Math.PI / 2 });
-  for (const sz of [-1, 1]) for (const fx of [-30, 0, 30])
-    lamps.push({ x: cx + fx + (rng() - 0.5) * 4, z: cz + sz * (BLOCK_D / 2 - 0.7),
-                 rot: sz > 0 ? 0 : Math.PI });
-  for (let i = 0; i < 7; i++) {
-    if (rng() < 0.45) continue;
-    const side = Math.floor(rng() * 4), t = rng() * 2 - 1;
-    const x = side < 2 ? t * (BLOCK_W / 2 - 6) : (side === 2 ? 1 : -1) * (BLOCK_W / 2 - 1.6);
-    const z = side < 2 ? (side === 0 ? 1 : -1) * (BLOCK_D / 2 - 1.6) : t * (BLOCK_D / 2 - 6);
-    trees.push({ x: cx + x, z: cz + z, s: 0.8 + rng() * 0.5 });
+  // Subway entrance: ~1 block in 9, on the avenue sidewalk, railing
+  // collider so the player walks around it, not through it.
+  const subways = [];
+  let subway = null;
+  if (hash2(bx, bz, 991) % 9 === 0) {
+    const sx = hash2(bx, bz, 992) % 2 ? 1 : -1;
+    subway = { x: cx + sx * (BLOCK_W / 2 - 1.75), z: cz + (sx > 0 ? -12 : 12),
+               rot: sx > 0 ? Math.PI / 2 : -Math.PI / 2 };
+    subways.push(subway);
+    const c = Math.abs(Math.cos(subway.rot)), sn = Math.abs(Math.sin(subway.rot));
+    const ex = 1.72 * c + 0.92 * sn, ez = 1.72 * sn + 0.92 * c; // geo bbox 3.44 x 1.8
+    colliders.push({ h: 1.15, rects: [{ minX: subway.x - ex, maxX: subway.x + ex,
+                                        minZ: subway.z - ez, maxZ: subway.z + ez }] });
+    glows.push({ x: subway.x + Math.sin(subway.rot) * 0.9,
+                 z: subway.z + Math.cos(subway.rot) * 0.9, rot: subway.rot,
+                 w: 3.6, d: 1.0, c: 0x9fe8bb, k: 1.15 });
   }
-  // Traffic lights at this chunk's SE intersection: 2 mast arms.
+  const clearOfSubway = (x, z, r = 4) => !subway || Math.hypot(subway.x - x, subway.z - z) >= r;
+  // Lampposts: regular ~24 m spacing, staggered across each road, kept
+  // clear of intersections/crosswalks (|z| <= 18 avenue sides, |x| <= 36
+  // street sides). Arm is local +Z; world arm dir = (sin rot, cos rot), so
+  // east side rot PI/2 -> arm +X over the avenue, west -PI/2 -> -X,
+  // south street rot 0 -> +Z, north PI -> -Z. All face their road.
+  for (const z of [-18, 6])
+    lamps.push({ x: cx + BLOCK_W / 2 - 0.7, z: cz + z, rot: Math.PI / 2 });
+  for (const z of [-6, 18])
+    lamps.push({ x: cx - BLOCK_W / 2 + 0.7, z: cz + z, rot: -Math.PI / 2 });
+  for (const x of [-36, -12, 12, 36])
+    lamps.push({ x: cx + x, z: cz + BLOCK_D / 2 - 0.7, rot: 0 });
+  for (const x of [-24, 0, 24])
+    lamps.push({ x: cx + x, z: cz - BLOCK_D / 2 + 0.7, rot: Math.PI });
+  // Trees in pits near the curb, slotted between the lamps so trunks and
+  // canopies never sit on a lamppost; deterministic keep/scale/colour.
+  const treeRng = rngFor(bx, bz, 81);
+  const treeSlots = [
+    ...[-6, 17].map(z => [cx + BLOCK_W / 2 - 1.4, cz + z]),
+    ...[-17, 6].map(z => [cx - BLOCK_W / 2 + 1.4, cz + z]),
+    ...[-24, 0, 24].map(x => [cx + x, cz + BLOCK_D / 2 - 1.4]),
+    ...[-36, -12, 12, 36].map(x => [cx + x, cz - BLOCK_D / 2 + 1.4]),
+  ];
+  for (const [x, z] of treeSlots) {
+    if (treeRng() < 0.18) continue; // gaps, not a uniform forest
+    if (nearKiosk(x, z, 3.2) || !clearOfSubway(x, z)) continue;
+    trees.push({ x, z, s: 0.85 + treeRng() * 0.4, rot: treeRng() * Math.PI * 2,
+                 ci: Math.floor(treeRng() * CANOPY_GREENS.length) });
+  }
+  // Street dressing, deterministic per block.
+  const dressRng = rngFor(bx, bz, 83);
+  const hydrantSlots = [
+    { x: cx + BLOCK_W / 2 - 0.65, z: cz - 12, rot: Math.PI / 2 },
+    { x: cx - 18, z: cz + BLOCK_D / 2 - 0.55, rot: 0 },
+    { x: cx - BLOCK_W / 2 + 0.65, z: cz + 12, rot: -Math.PI / 2 },
+    { x: cx + 18, z: cz - BLOCK_D / 2 + 0.55, rot: Math.PI },
+  ];
+  const hydrants = [];
+  const h0 = hash2(bx, bz, 84) % 4, hN = 1 + (hash2(bx, bz, 85) % 2);
+  for (let i = 0; i < hN; i++) {
+    const h = hydrantSlots[(h0 + i * 2) % 4];
+    if (clearOfSubway(h.x, h.z, 3) && !nearKiosk(h.x, h.z, 2.5)) hydrants.push(h);
+  }
+  // Benches facing the road (local +Z toward it), backs to the buildings,
+  // never in a doorway.
+  const benchSlots = [
+    { x: cx + BLOCK_W / 2 - 2.45, z: cz - 12, rot: Math.PI / 2 },
+    { x: cx + BLOCK_W / 2 - 2.45, z: cz + 12, rot: Math.PI / 2 },
+    { x: cx - BLOCK_W / 2 + 2.45, z: cz - 12, rot: -Math.PI / 2 },
+    { x: cx - BLOCK_W / 2 + 2.45, z: cz + 12, rot: -Math.PI / 2 },
+    { x: cx - 18, z: cz + BLOCK_D / 2 - 2.45, rot: 0 },
+    { x: cx + 18, z: cz + BLOCK_D / 2 - 2.45, rot: 0 },
+    { x: cx - 18, z: cz - BLOCK_D / 2 + 2.45, rot: Math.PI },
+    { x: cx + 18, z: cz - BLOCK_D / 2 + 2.45, rot: Math.PI },
+  ];
+  const benches = [];
+  const b0 = Math.floor(dressRng() * benchSlots.length);
+  for (let i = 0; i < benchSlots.length && benches.length < 3; i++) {
+    const b = benchSlots[(b0 + i * 3) % benchSlots.length];
+    if (!clearOfSubway(b.x, b.z) || nearKiosk(b.x, b.z, 3)) continue;
+    if (doors.some(d => Math.hypot(d.x - b.x, d.z - b.z) < 2.4)) continue;
+    benches.push(b);
+  }
+  // Trash cans on two opposite corners, offset from the traffic-light
+  // pole that stands at each corner (+-43.8, +-26.8 block-local).
+  const trash = [];
+  const t0 = hash2(bx, bz, 86) % 4;
+  for (let i = 0; i < 2; i++) {
+    const ci = (t0 + i * 2) % 4;
+    const sx = ci % 2 ? 1 : -1, sz = ci < 2 ? 1 : -1;
+    trash.push({ x: cx + sx * (BLOCK_W / 2 - 1.0), z: cz + sz * (BLOCK_D / 2 - 2.9),
+                 rot: dressRng() * Math.PI * 2 });
+  }
+  // Traffic lights at this chunk's SE intersection: one mast arm per
+  // corner, head over the far-side outer lane facing approaching traffic.
   const lights = [
-    { x: cx + AVE_X0 - 12.2, z: cz + ST_Z0 - 9.2, rot: Math.PI, axis: 'avenue' },  // faces northbound? head over avenue
-    { x: cx + AVE_X0 + 12.2, z: cz + ST_Z0 + 9.2, rot: 0, axis: 'avenue' },
-    { x: cx + AVE_X0 - 12.2, z: cz + ST_Z0 + 9.2, rot: Math.PI / 2, axis: 'street' },
-    { x: cx + AVE_X0 + 12.2, z: cz + ST_Z0 - 9.2, rot: -Math.PI / 2, axis: 'street' },
+    { x: cx + AVE_X0 - 12.2, z: cz + ST_Z0 + 9.2, rot: Math.PI / 2, axis: 'avenue' },  // SW pole, arm east, faces -Z
+    { x: cx + AVE_X0 + 12.2, z: cz + ST_Z0 - 9.2, rot: -Math.PI / 2, axis: 'avenue' }, // NE pole, arm west, faces +Z
+    { x: cx + AVE_X0 + 12.2, z: cz + ST_Z0 + 9.2, rot: Math.PI, axis: 'street' },      // SE pole, arm north, faces -X
+    { x: cx + AVE_X0 - 12.2, z: cz + ST_Z0 - 9.2, rot: 0, axis: 'street' },            // NW pole, arm south, faces +X
   ];
   scene.add(group);
-  chunks.set(key(bx, bz), { group, colliders, lamps, trees, buildings, doors, lights, bx, bz });
+  chunks.set(key(bx, bz), { group, colliders, lamps, trees, buildings, doors, lights,
+                            bx, bz, awnings, signs, glows, planters,
+                            hydrants, benches, trash, subways });
   propsDirty = true;
 }
 function dropChunk(k) {
@@ -316,13 +458,21 @@ function streamChunks(px, pz, immediate = false) {
     if (Math.abs(x - bx) > loadRadius || Math.abs(z - bz) > loadRadius) dropChunk(k);
   }
 }
-// LOD distances sit inside the fog so swaps are not visible.
-let lodDist = [65, 150], lodTimer = 0;
+// LOD: switch DOWN at lodDist, back UP at lodDist*0.85 (hysteresis, so a
+// building on the boundary does not flicker between models). Distances are
+// paired with fog in QUALITY so swaps land in meaningful fog: medium
+// lod [80,190] with fog 55..340 is ~9% fog at the LOD0->1 swap and ~47%
+// at LOD1->2; the models are similar enough at 80 m that 9% + hysteresis
+// reads as a detail change, not a pop, and the midground stays clear.
+let lodDist = [80, 190], lodTimer = 0;
 function updateLODs(px, pz, dt) {
   lodTimer -= dt; if (lodTimer > 0) return; lodTimer = 0.25;
   for (const c of chunks.values()) for (const b of c.buildings) {
     const d = Math.hypot(b.x - px, b.z - pz);
-    const want = d < lodDist[0] ? 0 : d < lodDist[1] ? 1 : 2;
+    let want;
+    if (b.cur === 0) want = d < lodDist[0] ? 0 : d < lodDist[1] ? 1 : 2;
+    else if (b.cur === 1) want = d < lodDist[0] * 0.85 ? 0 : d < lodDist[1] ? 1 : 2;
+    else want = d < lodDist[0] * 0.85 ? 0 : d < lodDist[1] * 0.85 ? 1 : 2;
     if (want !== b.cur) {
       if (b.lods[b.cur]) b.lods[b.cur].visible = false;
       if (b.lods[want]) b.lods[want].visible = true;
@@ -332,51 +482,132 @@ function updateLODs(px, pz, dt) {
 }
 
 // ---------- instanced props ----------
-const MAXP = 1400;
+// One InstancedMesh per prop type for the whole loaded city: each type is
+// ONE draw call total, never per chunk. Caps cover High (7x7=49 blocks):
+// lamps 11/blk=539, trees ~9/blk=441, dressing <=5/blk, awnings ~8/blk.
+const MAXP = 1400, MAXD = 600, MAXA = 900;
+// If a props geometry bakes vertex colours, honour them (white base);
+// otherwise tint with the flat colour. Instance colour multiplies either.
+function propMat(geo, color, rough = 0.85, metal = 0.05) {
+  const vc = !!geo.getAttribute('color');
+  return new THREE.MeshStandardMaterial({ color: vc ? 0xffffff : color,
+    roughness: rough, metalness: metal, vertexColors: vc });
+}
+function inst(geo, mat, cap, shadow = false) {
+  const m = new THREE.InstancedMesh(geo, mat, cap);
+  m.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  m.frustumCulled = false; m.castShadow = shadow; scene.add(m);
+  return m;
+}
 const metalMat = new THREE.MeshStandardMaterial({ color: 0x23282c, roughness: 0.55, metalness: 0.55 });
-const lampMesh = new THREE.InstancedMesh(lamppostGeometry(), metalMat, MAXP);
+const lampMesh = inst(lamppostGeometry(), metalMat, MAXP);
 const lensMat = new THREE.MeshStandardMaterial({ color: 0xfff3cf, emissive: 0xffc37a, emissiveIntensity: 0.08 });
-const lensMesh = new THREE.InstancedMesh(lampLensGeometry(), lensMat, MAXP);
+const lensMesh = inst(lampLensGeometry(), lensMat, MAXP);
 // Fake light pools under lamps at night (instanced transparent discs).
 const poolMat = new THREE.MeshBasicMaterial({ color: 0xffbe78, transparent: true, opacity: 0,
   blending: THREE.AdditiveBlending, depthWrite: false });
-const poolMesh = new THREE.InstancedMesh(
-  (() => { const g = new THREE.CircleGeometry(5.2, 20); g.rotateX(-Math.PI / 2); return g; })(),
-  poolMat, MAXP);
-const tlMesh = new THREE.InstancedMesh(trafficLightGeometry(), metalMat, 400);
-const tlLampMat = new THREE.MeshStandardMaterial({ color: 0x222222, emissive: 0xffffff, emissiveIntensity: 1 });
-const tlLampMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(0.145, 10, 8), tlLampMat, 1200);
-const treeTrunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.14, 0.2, 2.6, 6),
-  new THREE.MeshStandardMaterial({ color: 0x5a4230, roughness: 1 }), MAXP);
-const treeTop = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1.9, 1),
-  new THREE.MeshStandardMaterial({ color: 0x4a7c3a, roughness: 1, flatShading: true }), MAXP);
-for (const m of [lampMesh, lensMesh, poolMesh, tlMesh, tlLampMesh, treeTrunk, treeTop]) {
-  m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); m.frustumCulled = false; scene.add(m);
-}
-treeTop.castShadow = true;
+const ellipseGeo = (() => { const g = new THREE.CircleGeometry(1, 24); g.rotateX(-Math.PI / 2); return g; })();
+const poolMesh = inst(ellipseGeo, poolMat, MAXP);
+poolMesh.renderOrder = 2;
+const tlMesh = inst(trafficLightGeometry(), metalMat, 400);
+// Unlit material: instance colour is the lamp colour. A standard material's
+// white emissive is NOT tinted by instance colour, so every lamp (including
+// the off ones) glowed white in v2.1.
+const tlLampMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+const tlLampMesh = inst(new THREE.SphereGeometry(0.145, 10, 8), tlLampMat, 1200);
+// Coloured pool on the road under each traffic-light head (state colour).
+const trafficPoolMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true,
+  opacity: 0.14, blending: THREE.AdditiveBlending, depthWrite: false });
+const trafficPoolMesh = inst(ellipseGeo, trafficPoolMat, 400);
+trafficPoolMesh.renderOrder = 2;
+// Trees: real trunk + canopy geometries, canopy casts, trunk does not.
+const trunkGeo = treeTrunkGeometry(), canopyGeo = treeCanopyGeometry();
+const canopyVC = !!canopyGeo.getAttribute('color');
+const treeTrunk = inst(trunkGeo, propMat(trunkGeo, 0x5a4230, 1), MAXP);
+const treeTop = inst(canopyGeo,
+  new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, flatShading: true,
+    vertexColors: canopyVC }), MAXP, true);
+// Street dressing.
+const hydrantGeo = hydrantGeometry(), benchGeo = benchGeometry(),
+      trashGeo = trashCanGeometry(), planterGeo = planterGeometry(),
+      shrubGeo = shrubGeometry(), subwayGeo = subwayEntranceGeometry();
+const hydrantMesh = inst(hydrantGeo, propMat(hydrantGeo, 0xb03028, 0.6, 0.2), MAXD);
+const benchMesh = inst(benchGeo, propMat(benchGeo, 0x6e5136, 0.9), MAXD);
+const trashMesh = inst(trashGeo, propMat(trashGeo, 0x2e4638, 0.6, 0.4), MAXD);
+const planterMesh = inst(planterGeo, propMat(planterGeo, 0x8a8578, 1), MAXD);
+const shrubMesh = inst(shrubGeo, propMat(shrubGeo, 0x3f6b34, 1), MAXD);
+const subwayMesh = inst(subwayGeo, propMat(subwayGeo, 0x1f4d3a, 0.55, 0.35), 64);
+// Storefront awnings (sloped unit boxes, instance-coloured) + sign bands
+// (unlit so the instance colour is the sign colour, day and night).
+const unitBox = new THREE.BoxGeometry(1, 1, 1);
+const awningMesh = inst(unitBox,
+  new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.92 }), MAXA);
+const signMesh = inst(unitBox, new THREE.MeshBasicMaterial({ color: 0xffffff }), MAXA);
+// Night glow pools: storefronts, subway entrances, tall-building spill.
+const glowMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true,
+  opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+const glowMesh = inst(ellipseGeo, glowMat, MAXA);
+glowMesh.renderOrder = 2;
+// Car light decals for EVERY car in view (real SpotLights only cover the
+// nearest few): headlight pool + volumetric cone + taillight pool +
+// turn-signal blinkers. 34 must match CARS below.
+const CAR_LIGHT_N = 34;
+const headPoolMat = new THREE.MeshBasicMaterial({ color: 0xffdfae, transparent: true,
+  opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+const headPoolMesh = inst(ellipseGeo, headPoolMat, CAR_LIGHT_N);
+headPoolMesh.renderOrder = 2;
+const tailPoolMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true,
+  opacity: 0.12, blending: THREE.AdditiveBlending, depthWrite: false });
+const tailPoolMesh = inst(ellipseGeo, tailPoolMat, CAR_LIGHT_N);
+tailPoolMesh.renderOrder = 2;
+// Cone: apex at origin, opening along +Z (unit length/radius, scaled per
+// instance, flattened and tilted down a touch at placement time).
+const coneGeo = (() => {
+  const g = new THREE.ConeGeometry(1, 1, 18, 1, true);
+  g.rotateX(-Math.PI / 2); // apex -> -Z, base -> +Z
+  g.translate(0, 0, 0.5);  // apex at origin, base at z=1
+  return g;
+})();
+const coneMat = new THREE.MeshBasicMaterial({ color: 0xffdfae, transparent: true,
+  opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+const coneMesh = inst(coneGeo, coneMat, CAR_LIGHT_N * 2);
+coneMesh.renderOrder = 3;
+const signalMesh = inst(new THREE.BoxGeometry(0.17, 0.09, 0.06),
+  new THREE.MeshBasicMaterial({ color: 0xffa018 }), CAR_LIGHT_N * 4);
+
 const _m4 = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(),
-  _v = new THREE.Vector3(), _s = new THREE.Vector3(1, 1, 1);
+  _v = new THREE.Vector3(), _s = new THREE.Vector3(1, 1, 1), _col = new THREE.Color();
 function setInst(mesh, i, x, y, z, rotY = 0, s = 1) {
   _e.set(0, rotY, 0); _q.setFromEuler(_e); _v.set(x, y, z); _s.set(s, s, s);
+  _m4.compose(_v, _q, _s); mesh.setMatrixAt(i, _m4);
+}
+// Non-uniform scale + optional downward tilt about local X (awning slope,
+// headlight cone droop). Euler YXZ: yaw first, then tilt in the yawed frame.
+function setInstS(mesh, i, x, y, z, rotY, sx, sy, sz, tiltX = 0) {
+  _e.set(tiltX, rotY, 0, 'YXZ'); _q.setFromEuler(_e); _v.set(x, y, z); _s.set(sx, sy, sz);
   _m4.compose(_v, _q, _s); mesh.setMatrixAt(i, _m4);
 }
 let lampList = [], tlList = [];
 function rebuildProps() {
   if (!propsDirty) return; propsDirty = false;
-  let li = 0, ti = 0, tli = 0;
+  let li = 0, ti = 0, tli = 0, hi = 0, bi = 0, tri = 0, pi = 0, sui = 0,
+      ai = 0, si = 0, gi = 0;
   lampList = []; tlList = [];
   for (const c of chunks.values()) {
     for (const l of c.lamps) {
       if (li >= MAXP) break;
       setInst(lampMesh, li, l.x, 0.15, l.z, l.rot);
       setInst(lensMesh, li, l.x, 0.15, l.z, l.rot);
-      setInst(poolMesh, li, l.x + Math.sin(l.rot) * 3.0, 0.06, l.z + Math.cos(l.rot) * 3.0);
+      // Pool centred under the luminaire head, just above the road.
+      setInstS(poolMesh, li, l.x + Math.sin(l.rot) * LAMP_HEAD.z, 0.04,
+               l.z + Math.cos(l.rot) * LAMP_HEAD.z, l.rot, 5.2, 1, 5.2);
       lampList.push(l); li++;
     }
     for (const t of c.trees) {
       if (ti >= MAXP) break;
-      setInst(treeTrunk, ti, t.x, 1.45, t.z, 0, t.s);
-      setInst(treeTop, ti, t.x, 2.6 * t.s + 1.6, t.z, t.x, t.s);
+      setInst(treeTrunk, ti, t.x, 0.15, t.z, t.rot, t.s);
+      setInst(treeTop, ti, t.x, 0.15, t.z, t.rot, t.s);
+      treeTop.setColorAt(ti, _col.setHex((canopyVC ? CANOPY_TINTS : CANOPY_GREENS)[t.ci]));
       ti++;
     }
     for (const tl of c.lights) {
@@ -385,15 +616,53 @@ function rebuildProps() {
       tlList.push({ ...tl, chunkBx: c.bx, chunkBz: c.bz, idx: tli });
       tli++;
     }
+    for (const h of c.hydrants) if (hi < MAXD) setInst(hydrantMesh, hi++, h.x, 0.15, h.z, h.rot);
+    for (const b of c.benches) if (bi < MAXD) setInst(benchMesh, bi++, b.x, 0.15, b.z, b.rot);
+    for (const t of c.trash) if (tri < MAXD) setInst(trashMesh, tri++, t.x, 0.15, t.z, t.rot);
+    for (const p of c.planters) {
+      if (pi >= MAXD) break;
+      setInst(planterMesh, pi, p.x, 0.15, p.z, p.rot, p.s);
+      setInst(shrubMesh, pi, p.x, 0.15, p.z, p.rot, p.s); // shrub geometry already sits in planter
+      pi++;
+    }
+    for (const s2 of c.subways)
+      if (sui < 64) setInst(subwayMesh, sui++, s2.x, 0.15, s2.z, s2.rot);
+    for (const a of c.awnings) {
+      if (ai >= MAXA) break;
+      // Sloped down toward the street, outer edge ~3.0 m: above head
+      // height and the door prompt, never blocking either.
+      setInstS(awningMesh, ai, a.x, 3.18, a.z, a.rot, a.w, 0.09, 1.15, 0.30);
+      awningMesh.setColorAt(ai, _col.setHex(a.c));
+      ai++;
+    }
+    for (const s2 of c.signs) {
+      if (si >= MAXA) break;
+      setInstS(signMesh, si, s2.x, 3.92, s2.z, s2.rot, s2.w, 0.58, 0.16);
+      signMesh.setColorAt(si, _col.setHex(s2.c));
+      si++;
+    }
+    for (const g of c.glows) {
+      if (gi >= MAXA) break;
+      setInstS(glowMesh, gi, g.x, 0.19, g.z, g.rot, g.w / 2, 1, g.d);
+      glowMesh.setColorAt(gi, _col.setHex(g.c).multiplyScalar(g.k));
+      gi++;
+    }
   }
   for (const [mesh, n] of [[lampMesh, li], [lensMesh, li], [poolMesh, li],
-                           [treeTrunk, ti], [treeTop, ti], [tlMesh, tli]]) {
+                           [treeTrunk, ti], [treeTop, ti], [tlMesh, tli],
+                           [trafficPoolMesh, tli], [hydrantMesh, hi],
+                           [benchMesh, bi], [trashMesh, tri],
+                           [planterMesh, pi], [shrubMesh, pi],
+                           [subwayMesh, sui], [awningMesh, ai],
+                           [signMesh, si], [glowMesh, gi]]) {
     mesh.count = n; mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
   }
   tlLampMesh.count = tli * 3;
   updateTrafficLampColors(true);
 }
-// Traffic lamp colours, updated only when a phase flips.
+// Traffic lamp colours, updated only when a phase flips. Lamp spheres sit
+// proud of the head face (offset x 0.2 vs head half-width 0.17, r 0.145).
 const TL_COLORS = { red: new THREE.Color(0xff2a1e), yellow: new THREE.Color(0xffb400),
                     green: new THREE.Color(0x22dd66), off: new THREE.Color(0x1c1c1c) };
 let tlPhaseKey = '';
@@ -404,21 +673,128 @@ function updateTrafficLampColors(force = false) {
   tlPhaseKey = phaseKey;
   for (const tl of tlList) {
     const st = lightState(t, tl.chunkBx, tl.chunkBz)[tl.axis];
+    const c = Math.cos(tl.rot), s = Math.sin(tl.rot);
     TRAFFIC_LAMP_OFFSETS.forEach(([ox, oy, oz], j) => {
-      const c = Math.cos(tl.rot), s = Math.sin(tl.rot);
       setInst(tlLampMesh, tl.idx * 3 + j,
         tl.x + ox * c + oz * s, 0.15 + oy, tl.z - ox * s + oz * c);
       const on = (j === 0 && st === 'red') || (j === 1 && st === 'yellow') || (j === 2 && st === 'green');
       tlLampMesh.setColorAt(tl.idx * 3 + j, on ? TL_COLORS[st] : TL_COLORS.off);
     });
+    // Coloured pool under the head (middle lamp offset, on the road).
+    const [hx, , hz] = TRAFFIC_LAMP_OFFSETS[1];
+    setInstS(trafficPoolMesh, tl.idx, tl.x + hx * c + hz * s, 0.045,
+             tl.z - hx * s + hz * c, tl.rot, 2.7, 1, 2.7);
+    trafficPoolMesh.setColorAt(tl.idx, TL_COLORS[st]);
   }
   tlLampMesh.instanceMatrix.needsUpdate = true;
   if (tlLampMesh.instanceColor) tlLampMesh.instanceColor.needsUpdate = true;
+  trafficPoolMesh.instanceMatrix.needsUpdate = true;
+  if (trafficPoolMesh.instanceColor) trafficPoolMesh.instanceColor.needsUpdate = true;
+}
+
+// ---------- dynamic lighting: pooled real lights + per-car decals ----------
+// Reassignment is throttled; positions track their emitter every frame and
+// intensities ease toward target, so a light changing cars fades rather
+// than popping. `cars`/`nightFactor` are declared below; these run only
+// after boot, so the references are live by then.
+let dynTimer = 0;
+function assignDynamicLights(px, pz) {
+  const nearCars = [...cars]
+    .sort((a, b) => (a.x - px) ** 2 + (a.z - pz) ** 2 - ((b.x - px) ** 2 + (b.z - pz) ** 2))
+    .slice(0, poolSpotN);
+  spotPool.forEach((sp, i) => {
+    const car = nearCars[i] || null;
+    if (sp.userData.car !== car) { sp.userData.car = car; sp.intensity *= 0.25; }
+    sp.userData.target = car && nightFactor > 0.03 ? nightFactor * 110 : 0;
+  });
+  const nearLamps = lampList
+    .map(l => ({ l, d: (l.x - px) ** 2 + (l.z - pz) ** 2 }))
+    .sort((a, b) => a.d - b.d).slice(0, poolPointN);
+  pointPool.forEach((pt, i) => {
+    const lamp = nearLamps[i] ? nearLamps[i].l : null;
+    if (pt.userData.lamp !== lamp) { pt.userData.lamp = lamp; pt.intensity *= 0.25; }
+    pt.userData.target = lamp ? nightFactor * 55 : 0;
+  });
+}
+function updateDynamicLights(dt, px, pz) {
+  dynTimer -= dt;
+  if (dynTimer <= 0) { dynTimer = 0.15; assignDynamicLights(px, pz); }
+  const ease = Math.min(1, dt * 5);
+  for (const sp of spotPool) {
+    const car = sp.userData.car;
+    if (car) {
+      const fx = Math.sin(car.yaw), fz = Math.cos(car.yaw);
+      const len = CAR_VARIANTS[car.variant].len;
+      sp.position.set(car.x + fx * len / 2, 0.65, car.z + fz * len / 2);
+      sp.target.position.set(car.x + fx * (len / 2 + 17), 0, car.z + fz * (len / 2 + 17));
+    }
+    sp.intensity += (sp.userData.target - sp.intensity) * ease;
+  }
+  for (const pt of pointPool) {
+    const l = pt.userData.lamp;
+    if (l) pt.position.set(l.x + Math.sin(l.rot) * LAMP_HEAD.z,
+                           0.15 + LAMP_HEAD.y + 0.15,
+                           l.z + Math.cos(l.rot) * LAMP_HEAD.z);
+    pt.intensity += (pt.userData.target - pt.intensity) * ease;
+  }
+}
+// Brake-light colours: the tail mesh gets an unlit material (below) so
+// instance colour IS the lamp colour, HDR-bright when braking.
+const BRAKE_ON = new THREE.Color(2.4, 0.18, 0.12);
+const BRAKE_OFF = new THREE.Color(0.45, 0.03, 0.05);
+const TAILPOOL_ON = new THREE.Color(1.6, 0.12, 0.08);
+const TAILPOOL_OFF = new THREE.Color(0.5, 0.04, 0.04);
+function updateCarLights() {
+  const blink = (performance.now() / 1000 * 1.7) % 1 < 0.55;
+  let tailDirty = false;
+  cars.forEach((car, i) => {
+    const fx = Math.sin(car.yaw), fz = Math.cos(car.yaw);
+    const rx = Math.cos(car.yaw), rz = -Math.sin(car.yaw); // local +X (car's left)
+    const { len, wid } = CAR_VARIANTS[car.variant];
+    // Elongated headlight pool ahead, red pool behind.
+    setInstS(headPoolMesh, i, car.x + fx * (len / 2 + 3.4), 0.045,
+             car.z + fz * (len / 2 + 3.4), car.yaw, 1.75, 1, 4.4);
+    setInstS(tailPoolMesh, i, car.x - fx * (len / 2 + 1.3), 0.045,
+             car.z - fz * (len / 2 + 1.3), car.yaw, 1.3, 1, 1.9);
+    // One cone per headlight, apex at the lens, opening forward-down.
+    for (let j = 0; j < 2; j++) {
+      const side = (j ? 1 : -1) * wid * 0.32;
+      setInstS(coneMesh, i * 2 + j,
+        car.x + fx * (len / 2 + 0.05) + rx * side, 0.62,
+        car.z + fz * (len / 2 + 0.05) + rz * side,
+        car.yaw, 1.55, 1.05, 9.5, 0.05);
+    }
+    // Turn signals at all four corners; only the turning side blinks
+    // (scale ~0 hides the rest). Visible in daylight too.
+    let k = i * 4;
+    for (const end of [1, -1]) for (const side of [1, -1]) {
+      const on = car.turnSignal === side && blink;
+      setInst(signalMesh, k++,
+        car.x + fx * end * (len / 2 + 0.03) + rx * side * (wid / 2 - 0.02), 0.68,
+        car.z + fz * end * (len / 2 + 0.03) + rz * side * (wid / 2 - 0.02),
+        car.yaw, on ? 1 : 0.001);
+    }
+    if (car._tailBrake !== car.braking) {
+      car._tailBrake = car.braking;
+      fleet.parts.tail.setColorAt(i, car.braking ? BRAKE_ON : BRAKE_OFF);
+      tailPoolMesh.setColorAt(i, car.braking ? TAILPOOL_ON : TAILPOOL_OFF);
+      tailDirty = true;
+    }
+  });
+  for (const m of [headPoolMesh, tailPoolMesh, coneMesh, signalMesh])
+    m.instanceMatrix.needsUpdate = true;
+  if (tailDirty) {
+    if (fleet.parts.tail.instanceColor) fleet.parts.tail.instanceColor.needsUpdate = true;
+    if (tailPoolMesh.instanceColor) tailPoolMesh.instanceColor.needsUpdate = true;
+  }
 }
 
 // ---------- traffic AI ----------
 const CARS = 34;
 const fleet = makeCarFleet(scene, CARS);
+// Unlit tail material: per-instance colour is the brake-light colour
+// (a standard material's emissive is shared and cannot brighten per car).
+fleet.parts.tail.material = new THREE.MeshBasicMaterial({ color: 0xffffff });
 const carPalette = [0xc0c4c8,0x22262b,0x8c1f28,0x2456a6,0xe8e8e8,0x3a6b4f,0x6b4a8c,0x74665a];
 const cars = [];
 function spawnCar(car, px, pz, far = false) {
@@ -450,7 +826,7 @@ function spawnCar(car, px, pz, far = false) {
   if (fleet.parts.body.instanceColor) fleet.parts.body.instanceColor.needsUpdate = true;
 }
 for (let i = 0; i < CARS; i++) {
-  const car = { i, x: 0, z: 0, dx: 0, dz: 1, yaw: 0, speed: 0, cruise: 10, lane: 3.4, variant: 0, wheelSpin: 0, lastTurn: '' };
+  const car = { i, x: 0, z: 0, dx: 0, dz: 1, yaw: 0, speed: 0, cruise: 10, lane: 3.4, variant: 0, wheelSpin: 0, lastTurn: '', braking: false, turnSignal: 0, turnTimer: 0, _tailBrake: null };
   cars.push(car);
 }
 function laneTarget(car) {
@@ -469,40 +845,50 @@ function updateCars(dt, px, pz, py, frame) {
     if (distP > 170 && (frame + car.i) % 2) continue; // throttle far cars
     const step = dt * (distP > 170 ? 2 : 1);
     // --- obstacle gap: car ahead in same lane, or player in the road ---
+    // Length-adjusted so the 5.2 m stop gap in carTargetSpeed is bumper
+    // spacing, not centre distance (a truck behind a truck needs 6.4 m of
+    // centres just to touch).
+    const carLen = CAR_VARIANTS[car.variant].len;
     let gap = Infinity;
     for (const o of cars) {
       if (o === car || o.dx !== car.dx || o.dz !== car.dz) continue;
       const rx = o.x - car.x, rz = o.z - car.z;
       const ahead = rx * car.dx + rz * car.dz;
       const lat = Math.abs(rx * car.dz - rz * car.dx);
-      if (ahead > 0 && ahead < 22 && lat < 2.3) gap = Math.min(gap, ahead);
+      if (ahead > 0 && ahead < 22 && lat < 2.3)
+        gap = Math.min(gap, ahead - (carLen + CAR_VARIANTS[o.variant].len) / 2 + 4.5);
     }
     if (py < 4.5) {
       const rx = px - car.x, rz = pz - car.z;
       const ahead = rx * car.dx + rz * car.dz;
       const lat = Math.abs(rx * car.dz - rz * car.dx);
-      if (ahead > 0 && ahead < 20 && lat < 2.5) gap = Math.min(gap, ahead + 1.2);
+      if (ahead > 0 && ahead < 20 && lat < 2.5)
+        gap = Math.min(gap, ahead - (carLen + 2.1) / 2 + 4.5);
     }
     // --- traffic light ahead ---
-    let lightStop = null, inter = null;
+    // Stop points sit before the crosswalk bands (avenue band edge 11.4 m
+    // from centre, street band edge 15.4 m) with room for the car's nose:
+    // centre stops 1.5 m short of the stop point. The old points put the
+    // front bumper on the zebra stripes.
+    let lightStop = null;
     if (car.dx === 0) {
-      const stIdx = car.dz > 0 ? Math.ceil((car.z + 11 - ST_Z0) / PITCH_Z)
-                               : Math.floor((car.z - 11 - ST_Z0) / PITCH_Z);
+      const stIdx = car.dz > 0 ? Math.ceil((car.z + 13.2 - ST_Z0) / PITCH_Z)
+                               : Math.floor((car.z - 13.2 - ST_Z0) / PITCH_Z);
       const cz = ST_Z0 + stIdx * PITCH_Z;
-      const dStop = (cz - car.dz * 11.5 - car.z) * car.dz;
+      const dStop = (cz - car.dz * 13.2 - car.z) * car.dz;
       const aveIdx = Math.round((car.x - AVE_X0) / PITCH_X);
-      inter = { ix: aveIdx, iz: stIdx, cx: AVE_X0 + aveIdx * PITCH_X, cz };
       if (dStop > -2 && lightState(t, aveIdx, stIdx).avenue !== 'green') lightStop = Math.max(0, dStop);
     } else {
-      const aveIdx = car.dx > 0 ? Math.ceil((car.x + 14 - AVE_X0) / PITCH_X)
-                                : Math.floor((car.x - 14 - AVE_X0) / PITCH_X);
+      const aveIdx = car.dx > 0 ? Math.ceil((car.x + 16.2 - AVE_X0) / PITCH_X)
+                                : Math.floor((car.x - 16.2 - AVE_X0) / PITCH_X);
       const cx = AVE_X0 + aveIdx * PITCH_X;
-      const dStop = (cx - car.dx * 14.5 - car.x) * car.dx;
+      const dStop = (cx - car.dx * 16.2 - car.x) * car.dx;
       const stIdx = Math.round((car.z - ST_Z0) / PITCH_Z);
-      inter = { ix: aveIdx, iz: stIdx, cx, cz: ST_Z0 + stIdx * PITCH_Z };
       if (dStop > -2 && lightState(t, aveIdx, stIdx).street !== 'green') lightStop = Math.max(0, dStop);
     }
     const target = carTargetSpeed(car.cruise, gap, lightStop);
+    car.braking = target < car.speed - 0.5 || (target < 0.1 && car.speed < 1); // incl. held at a light
+    if (car.turnTimer > 0) { car.turnTimer -= step; if (car.turnTimer <= 0) car.turnSignal = 0; }
     car.speed += Math.max(-9 * step, Math.min(4.5 * step, target - car.speed));
     if (car.speed < 0.01 && target < 0.01) car.speed = 0;
     // --- move + lane keeping (gentle lateral pull makes turns curve) ---
@@ -513,13 +899,19 @@ function updateCars(dt, px, pz, py, frame) {
     const latMove = Math.max(-2.2 * step, Math.min(2.2 * step, latErr * 1.6 * step));
     if (lt.axis === 'x') car.x += latMove; else car.z += latMove;
     // --- turn at intersection centre ---
-    if (inter && car.speed > 2) {
-      const dc = Math.hypot(car.x - inter.cx, car.z - inter.cz);
-      const k = inter.ix + ',' + inter.iz;
-      if (dc < 3.2 && car.lastTurn !== k) {
+    // Keyed off crossing the centre line (intersectionAt): the old radial
+    // test (dc < 3.2 from a centre that flipped to the next intersection
+    // 11-14 m early, with lane offsets of 2.7-7.4 m) could never fire, so
+    // no car ever turned.
+    if (car.speed > 2) {
+      const inter = intersectionAt(car.x, car.z, car.dx, car.dz,
+                                   Math.max(0.9, car.speed * step * 0.75));
+      const k = inter && inter.ix + ',' + inter.iz;
+      if (inter && car.lastTurn !== k) {
         car.lastTurn = k;
         if (Math.random() < 0.38) {
           const left = Math.random() < 0.5;
+          car.turnSignal = left ? 1 : -1; car.turnTimer = 2.5; // blink through the turn
           const ndx = left ? car.dz : -car.dz, ndz = left ? -car.dx : car.dx;
           car.dx = ndx; car.dz = ndz;
           car.lane = car.dx === 0 ? (Math.random() < 0.55 ? 3.4 : 7.4)
@@ -545,8 +937,8 @@ const SKY_KEYS = [ // hour, sky, sun colour, sun intensity, hemi intensity
   [4.5, 0x0d1330, 0x8fb4e8, 0.22, 0.16],
   [6,   0x7a86b8, 0xffb37a, 0.7, 0.35],
   [7.5, 0xa8c8e8, 0xffd9a8, 1.9, 0.75],
-  [10,  0x9fc7e8, 0xfff2dd, 2.5, 0.95],
-  [16,  0x9cc2e4, 0xfff0d4, 2.35, 0.92],
+  [10,  0x9fc7e8, 0xfff2dd, 2.5, 1.0],
+  [16,  0x9cc2e4, 0xfff0d4, 2.35, 0.97],
   [18.5,0xe8a878, 0xff9a52, 1.15, 0.55],
   [19.8,0x4a4a78, 0xff8a5e, 0.35, 0.3],
   [21,  0x0d1330, 0x8fb4e8, 0.22, 0.17],
@@ -584,21 +976,20 @@ function updateDayNight(dt, px, pz) {
   stars.position.set(px, 0, pz);
   lensMat.emissiveIntensity = 0.08 + nightFactor * 2.6;
   poolMat.opacity = nightFactor * 0.34;
-  tlLampMat.emissiveIntensity = 0.75 + nightFactor * 1.5;
+  tlLampMat.color.setScalar(0.8 + nightFactor * 0.75); // lamps pop at night
   for (const m of windowMats) m.emissiveIntensity = nightFactor * 0.85;
   fleet.parts.head.material.emissiveIntensity = 0.5 + nightFactor * 2.4;
-  fleet.parts.tail.material.emissiveIntensity = 0.5 + nightFactor * 1.6;
-  // Pooled real point lights at the 3 nearest lampposts.
-  if (nightFactor > 0.15 && lampList.length) {
-    const near = lampList
-      .map(l => ({ l, d: (l.x - px) ** 2 + (l.z - pz) ** 2 }))
-      .sort((x, y) => x.d - y.d).slice(0, 3);
-    poolLights.forEach((p, i) => {
-      const l = near[i] && near[i].l;
-      if (l) p.position.set(l.x + Math.sin(l.rot) * 3, 6.4, l.z + Math.cos(l.rot) * 3);
-      p.intensity = nightFactor * 55;
-    });
-  } else poolLights.forEach(p => p.intensity = 0);
+  // (tail lights are unlit instance-coloured; see updateCarLights)
+  // Dynamic-light decals: pools/cones fade in with darkness, modest
+  // additive opacities so nothing blows out; brake/traffic stay visible
+  // in daylight at low opacity.
+  renderer.toneMappingExposure = 1.12 + nightFactor * 0.05;
+  headPoolMat.opacity = nightFactor * 0.30;
+  coneMat.opacity = nightFactor * 0.11;
+  tailPoolMat.opacity = 0.12 + nightFactor * 0.36;
+  trafficPoolMat.opacity = 0.14 + nightFactor * 0.24;
+  glowMat.opacity = nightFactor * 0.24;
+  // Real pooled lights are assigned in assignDynamicLights (7 Hz).
   const hh = Math.floor(h), mm = Math.floor((h - hh) * 60);
   $('clock').textContent = `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
@@ -686,12 +1077,15 @@ function stepPlayer(dt) {
   const vx = (-sin * f + cos * s) * speed;
   const vz = (-cos * f - sin * s) * speed;
   const steps = Math.max(1, Math.ceil(Math.hypot(vx, vz) * dt / 0.25));
+  const startX = player.pos.x, startZ = player.pos.z;
   for (let i = 0; i < steps; i++) {
     player.pos.x += vx * dt / steps;
     player.pos.z += vz * dt / steps;
     if (inside) collideInterior(); else collideResolve();
   }
-  if (!inside) player.dist += Math.hypot(vx, vz) * dt * (len > 0.01 ? 1 : 0);
+  // Actual displacement, not intended velocity: running into a wall used
+  // to rack up kilometres without moving.
+  if (!inside) player.dist += Math.hypot(player.pos.x - startX, player.pos.z - startZ);
   if (inside) {
     player.pos.y = EYE;
   } else {
@@ -713,10 +1107,12 @@ function stepPlayer(dt) {
 // ---------- interiors ----------
 const interiorScene = new THREE.Scene();
 interiorScene.background = new THREE.Color(0x14161c);
-interiorScene.add(new THREE.HemisphereLight(0xfff4e0, 0x4a4238, 1.15));
-const interiorLight = new THREE.PointLight(0xffe2b0, 60, 40, 1.6);
+interiorScene.add(new THREE.HemisphereLight(0xfff4e0, 0x4a4238, 1.25));
+const interiorLight = new THREE.PointLight(0xffe2b0, 80, 46, 1.6);
 interiorLight.position.set(0, 3, 0);
-interiorScene.add(interiorLight);
+const interiorFill = new THREE.PointLight(0xfff0d8, 26, 32, 1.7);
+interiorFill.position.set(2, 2.3, 2);
+interiorScene.add(interiorLight, interiorFill);
 let inside = null; // {group, colliders, w, d, exit, name, saved:{pos,yaw,pitch}}
 let nearDoor = null;
 function doorInterior(door) {
@@ -752,6 +1148,7 @@ function tryEnterExit() {
   const built = buildInterior(THREE, type, door.seed);
   interiorScene.add(built.group);
   interiorLight.position.set(0, type.h - 0.6, 0);
+  interiorFill.position.set(built.w * 0.25, 2.3, built.d * 0.2);
   inside = { ...built, name, typeName: type.name,
              saved: { pos: player.pos.clone(), yaw: player.yaw, pitch: player.pitch } };
   player.pos.set(built.spawn.x, EYE, built.spawn.z);
@@ -759,10 +1156,19 @@ function tryEnterExit() {
   $('prompt').style.display = 'none';
   $('place').textContent = name;
   $('place').style.display = 'block';
+  $('enterBtn').textContent = 'EXIT';
 }
 function exitInterior() {
   interiorScene.remove(inside.group);
-  inside.group.traverse(o => { if (o.isMesh) o.geometry.dispose(); });
+  const mats = new Set();
+  inside.group.traverse(o => {
+    if (o.isMesh) {
+      o.geometry.dispose();
+      for (const m of [].concat(o.material)) mats.add(m);
+    }
+  });
+  for (const m of mats) m.dispose(); // materials leaked on every entry before
+  $('enterBtn').textContent = 'ENTER';
   player.pos.copy(inside.saved.pos);
   player.yaw = inside.saved.yaw; player.pitch = inside.saved.pitch;
   inside = null;
@@ -776,24 +1182,29 @@ function collideInterior() {
   if (push) { player.pos.x += push.x; player.pos.z += push.z; }
 }
 function updatePrompt() {
+  const act = isTouch ? 'Tap ENTER' : 'E';
   if (inside) {
     const near = Math.hypot(player.pos.x - inside.exit.x, player.pos.z - inside.exit.z) < 2.6;
     $('prompt').style.display = near ? 'block' : 'none';
-    if (near) $('prompt').textContent = 'E — Exit to street';
+    if (near) $('prompt').textContent = `${act} — Exit to street`;
     return;
   }
   nearDoor = findNearDoor();
   if (nearDoor && !player.fly) {
     $('prompt').style.display = 'block';
-    $('prompt').textContent = `E — Enter ${doorInterior(nearDoor).name}`;
+    $('prompt').textContent = `${act} — Enter ${doorInterior(nearDoor).name}`;
   } else $('prompt').style.display = 'none';
 }
 
 // ---------- quality ----------
+// fogNear/fogFar paired with lod so LOD swaps land in fog (see updateLODs):
+// low swap fog ~10%/44%, medium ~9%/47%, high ~0%/40% (high models are
+// detailed far out, so the near swap is barely a change).
+// spots/points = dynamic-light pool sizes driven at this quality.
 const QUALITY = {
-  low:    { pr: 1,    radius: 1, shadow: 0,    fogFar: 235, lod: [48, 105] },
-  medium: { pr: 1.25, radius: 2, shadow: 1024, fogFar: 340, lod: [65, 150] },
-  high:   { pr: 1.75, radius: 3, shadow: 2048, fogFar: 540, lod: [95, 240] },
+  low:    { pr: 1,    radius: 1, shadow: 0,    fogNear: 40,  fogFar: 235, lod: [55, 120],  spots: 2, points: 2 },
+  medium: { pr: 1.25, radius: 2, shadow: 1024, fogNear: 55,  fogFar: 340, lod: [80, 190],  spots: 4, points: 4 },
+  high:   { pr: 1.75, radius: 3, shadow: 2048, fogNear: 110, fogFar: 540, lod: [110, 280], spots: 6, points: 6 },
 };
 function applyQuality(name) {
   const q = QUALITY[name];
@@ -805,11 +1216,15 @@ function applyQuality(name) {
     sun.shadow.mapSize.set(q.shadow, q.shadow);
     if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
   }
-  scene.fog.near = q.fogFar * 0.2;
+  scene.fog.near = q.fogNear;
   scene.fog.far = q.fogFar;
+  poolSpotN = q.spots; poolPointN = q.points; dynTimer = 0; // reassign pools
   camera.far = q.fogFar + 380;
   onResize();
-  streamChunks(player.pos.x, player.pos.z);
+  // Inside, player.pos is interior-local: stream around the street
+  // position we will exit to, not around the origin.
+  const anchor = inside ? inside.saved.pos : player.pos;
+  streamChunks(anchor.x, anchor.z);
 }
 for (const id of ['quality', 'quality2']) $(id).addEventListener('change', e => {
   $('quality').value = $('quality2').value = e.target.value;
@@ -848,6 +1263,8 @@ function loop() {
       updateCars(dt, player.pos.x, player.pos.z, player.pos.y - EYE, frame);
       updateTrafficLampColors();
       updateDayNight(dt, player.pos.x, player.pos.z);
+      updateCarLights();
+      updateDynamicLights(dt, player.pos.x, player.pos.z);
       renderer.render(scene, camera);
     }
     fpsAcc += dt; fpsN++; hudTimer -= dt;
